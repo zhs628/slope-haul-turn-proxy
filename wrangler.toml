@@ -1,0 +1,6 @@
+name = "slope-haul-turn-proxy"
+main = "worker.mjs"
+compatibility_date = "2026-12-02"
+
+[vars]
+APP_ORIGIN = "https://slope-haul-lab.zhanghaosheng628.chatgpt.site"
