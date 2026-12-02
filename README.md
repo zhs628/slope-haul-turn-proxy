@@ -1,9 +1,11 @@
-# 坡道牵引 · 个人代理
+# 坡道牵引个人代理
 
-这个 Worker 为坡道牵引的四人房间转发游戏输入和状态。任何知道 Worker 链接的人都能创建房间。客人用房间码加入，房主退出后房间关闭。
+此 Worker 向已认证的 App 客户端发放短期 WebRTC TURN 凭据。游戏客户端直接连接 Cloudflare TURN。Worker 没有公开转发任意 URL 的接口。
 
-1. 解压下载包。创建名为 `slope-haul-turn-proxy` 的 GitHub 仓库，初始化 README，把 `worker.mjs`、`wrangler.toml` 和 `README.md` 上传到仓库根目录。已有同名仓库时，直接替换根目录中的三个文件。
-2. 在 Cloudflare 打开 **Workers & Pages → Create application → Connect GitHub** 并选择仓库。根目录保持默认，构建命令留空，部署命令使用 `npx wrangler deploy`。Worker 名称需要和 `wrangler.toml` 一致。Wrangler 会创建房间所需的 Durable Object，部署无需填写环境变量或密钥。
-3. 复制 Cloudflare 提供的 `https://…workers.dev` 地址。在主机和客机的试玩 App 里打开「设置 → 个人代理 → 连接已有代理」，分别粘贴同一个地址并保存。房主创建房间后，将房间码发给客人。
+1. 在 Cloudflare Realtime 创建 TURN key，记录 key ID 和 token。
+2. 将这个目录部署为 Cloudflare Worker。可用 Cloudflare 控制台配置工程，或使用 Wrangler。若试玩站用了自己的域名，修改 `APP_ORIGIN` 为实际站点源。
+3. 在 Worker 设置秘密变量 `TURN_KEY_ID`、`TURN_API_TOKEN` 和 `PROXY_KEY`。连接用的 `PROXY_KEY` 是自定的 64 位小写十六进制密钥。可用 `openssl rand -hex 32` 生成。
+4. 回到「设置 → 个人代理 → 连接已有代理」，填写 Worker 的 HTTPS 地址和 `PROXY_KEY`。保存时 App 会检查健康状态并尝试获取 TURN 凭据。
+5. 进入新房间时 App 会向 Worker 申请短期凭据。需要测试中继时，在开房前开启「下次进房强制 TURN」，并在联机页确认连接显示「TURN 中继」。
 
-旧版 TURN 工程升级后可沿用原来的 Worker 地址。双方更新 App 后，重新保存地址以启用新版中继。部署后的 `/health` 应返回 `{"service":"slope-haul-relay","version":2}`。
+Cloudflare 的 TURN key ID 和 token 都留在 Worker 的秘密变量中。部署和流量由你自己的 Cloudflare 帐户管理。
