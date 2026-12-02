@@ -1,46 +1,120 @@
-const protocol = { service: "slope-haul-turn-proxy", version: 1 };
+import { DurableObject } from "cloudflare:workers";
+
+const roomPath = /^\/room\/([A-F0-9]{8})$/;
+const buildPattern = /^[a-f0-9]{16}$/;
+const protocol = { service: "slope-haul-relay", version: 2 };
+const maxPlayers = 4;
+
+function health(status = 200) {
+  return Response.json(protocol, {
+    status,
+    headers: { "access-control-allow-origin": "*", "cache-control": "no-store" }
+  });
+}
 
 export default {
-  async fetch(request, env) {
-    const origin = request.headers.get("origin");
-    const path = new URL(request.url).pathname;
-    if (!env.APP_ORIGIN || origin !== env.APP_ORIGIN) {
-      return Response.json({ error: "请在 Worker 设置正确的 APP_ORIGIN" }, { status: 403 });
-    }
-    const headers = {
-      "access-control-allow-origin": origin,
-      "access-control-allow-headers": "Authorization",
-      "access-control-allow-methods": "GET, POST, OPTIONS",
-      "cache-control": "no-store",
-      "vary": "Origin"
-    };
-    const reply = (body, status = 200) => Response.json(body, { status, headers });
-    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers });
-    if (!/^[a-f0-9]{64}$/.test(env.PROXY_KEY ?? "") || !env.TURN_KEY_ID || !env.TURN_API_TOKEN) {
-      return reply({ error: "缺少 Worker 密钥或 TURN 配置" }, 503);
-    }
-    const provided = request.headers.get("authorization") ?? "";
-    const expected = "Bearer " + env.PROXY_KEY;
-    if (provided.length !== expected.length) return reply({ error: "连接密钥不匹配" }, 401);
-    let difference = 0;
-    for (let i = 0; i < expected.length; i++) difference |= provided.charCodeAt(i) ^ expected.charCodeAt(i);
-    if (difference) return reply({ error: "连接密钥不匹配" }, 401);
-    if (path === "/health" && request.method === "GET") return reply(protocol);
-    if (path !== "/ice" || request.method !== "POST") return reply({ error: "接口不存在" }, 404);
-    try {
-      const url = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`;
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { authorization: `Bearer ${env.TURN_API_TOKEN}`, "content-type": "application/json" },
-        body: JSON.stringify({ ttl: 3600 }),
-        signal: AbortSignal.timeout(12_000)
-      });
-      if (!response.ok) return reply({ error: "Cloudflare TURN 发放凭据失败" }, 502);
-      const result = await response.json();
-      if (!Array.isArray(result.iceServers)) return reply({ error: "Cloudflare TURN 响应格式错误" }, 502);
-      return reply({ ...protocol, iceServers: result.iceServers });
-    } catch {
-      return reply({ error: "Cloudflare TURN 暂时不可用" }, 502);
-    }
+  fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/health" && request.method === "GET") return health(env.ROOMS ? 200 : 503);
+    const room = roomPath.exec(url.pathname);
+    if (!room) return new Response(null, { status: 404 });
+    if (request.method !== "GET" || request.headers.get("Upgrade")?.toLowerCase() !== "websocket")
+      return new Response(null, { status: 426 });
+    return env.ROOMS.get(env.ROOMS.idFromName(room[1])).fetch(request);
   }
 };
+
+export class RelayRoom extends DurableObject {
+  rates = new WeakMap();
+
+  fetch(request) {
+    const params = new URL(request.url).searchParams;
+    const role = params.get("role");
+    const build = params.get("build");
+    if (!buildPattern.test(build) || !["host", "guest"].includes(role))
+      return new Response(null, { status: 400 });
+
+    const existing = this.liveSockets();
+    const host = existing.find(socket => socket.deserializeAttachment().id === "host");
+    const hostState = host?.deserializeAttachment();
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    const response = new Response(null, { status: 101, webSocket: client });
+
+    let error;
+    if (role === "host" && host) error = "房间码冲突，请重新创建。";
+    if (role === "guest") {
+      if (!host) error = "房间已结束或房间码无效。请确认双方使用同一个 Worker。";
+      else if (hostState.build !== build) error = "试玩版本不同，请退出并更新。";
+      else if (existing.filter(socket => socket.deserializeAttachment().room === hostState.room).length >= maxPlayers)
+        error = "房间已满。";
+    }
+    if (error) {
+      server.send(JSON.stringify({ type: "error", error }));
+      server.close(1008);
+      return response;
+    }
+
+    const id = role === "host" ? "host" : crypto.randomUUID();
+    const room = hostState?.room ?? crypto.randomUUID();
+    server.serializeAttachment({ id, room, build });
+    server.send(JSON.stringify({ type: "welcome", id }));
+    if (host) this.deliver(host, { type: "joined", id });
+    return response;
+  }
+
+  liveSockets() {
+    return this.ctx.getWebSockets().filter(socket =>
+      socket.readyState === WebSocket.OPEN && socket.deserializeAttachment());
+  }
+
+  deliver(socket, message) {
+    try { socket.send(JSON.stringify(message)); } catch { /* The socket disconnected. */ }
+  }
+
+  webSocketMessage(socket, message) {
+    const member = socket.deserializeAttachment();
+    if (!member || typeof message !== "string" || message.length > 4608) {
+      socket.close(1008);
+      return;
+    }
+    const second = Math.floor(Date.now() / 1000);
+    let rate = this.rates.get(socket);
+    if (rate?.second !== second) {
+      rate = { second, count: 0 };
+      this.rates.set(socket, rate);
+    }
+    if (++rate.count > 300) {
+      socket.close(1008);
+      return;
+    }
+    let data;
+    try { data = JSON.parse(message); } catch { return; }
+    if (typeof data?.to !== "string" || typeof data.payload !== "string" || data.payload.length > 4096 ||
+        (member.id === "host" ? data.to === "host" : data.to !== "host")) return;
+
+    for (const target of this.liveSockets()) {
+      const { id, room } = target.deserializeAttachment();
+      if (room === member.room && id === data.to) {
+        this.deliver(target, { type: "data", from: member.id, payload: data.payload });
+        break;
+      }
+    }
+  }
+
+  webSocketClose(socket) {
+    const member = socket.deserializeAttachment();
+    if (!member) return;
+    socket.serializeAttachment(null);
+    for (const target of this.liveSockets()) {
+      const { id, room } = target.deserializeAttachment();
+      if (room !== member.room) continue;
+      if (member.id === "host") target.close(4001, "Host left");
+      else if (id === "host") this.deliver(target, { type: "left", id: member.id });
+    }
+  }
+
+  webSocketError(socket) {
+    this.webSocketClose(socket);
+  }
+}
